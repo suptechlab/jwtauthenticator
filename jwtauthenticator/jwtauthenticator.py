@@ -30,6 +30,12 @@ class JSONWebTokenLoginHandler(BaseHandler):
         auth_param_content = self.get_argument(param_name, default="") if param_name else None
         project_param_content = self.get_argument(project_param_name, default="") if project_param_name else None
 
+        # A one-time code from GovSpace, which this hub trades for an access token server to server, so the
+        # token itself never goes in the web address. Only read when code_redeem_url is set.
+        code_param_name = self.authenticator.code_param_name
+        code_redeem_url = self.authenticator.code_redeem_url
+        code_param_content = self.get_argument(code_param_name, default="") if (code_redeem_url and code_param_name) else None
+
         signing_certificate = self.authenticator.signing_certificate
         secret = self.authenticator.secret
         algorithms = self.authenticator.algorithms
@@ -75,6 +81,10 @@ class JSONWebTokenLoginHandler(BaseHandler):
                 auth_param_content = parse.parse_qs(parse.urlparse(next_url).query).get(param_name, "")
                 if isinstance(auth_param_content, list):
                     auth_param_content = auth_param_content[0]
+            if code_redeem_url and code_param_name:
+                code_param_content = parse.parse_qs(parse.urlparse(next_url).query).get(code_param_name, "")
+                if isinstance(code_param_content, list):
+                    code_param_content = code_param_content[0]
 
         if auth_url and retpath_param:
             auth_url += ("{prefix}{param}=https://{host}{url}".format(
@@ -84,7 +94,12 @@ class JSONWebTokenLoginHandler(BaseHandler):
                 url=_url,
             ))
 
-        if bool(auth_header_content) + bool(auth_cookie_content) + bool(auth_param_content) > 1:
+        if code_param_content:
+            # The code wins over any token alongside it: it is the newer way in.
+            token = self.redeem_code(code_redeem_url, code_param_content, self.authenticator.code_audience, self.log)
+            if not token:
+                return self.auth_failed(auth_url)
+        elif bool(auth_header_content) + bool(auth_cookie_content) + bool(auth_param_content) > 1:
             raise web.HTTPError(400)
         elif auth_header_content:
             token = auth_header_content
@@ -256,6 +271,29 @@ class JSONWebTokenLoginHandler(BaseHandler):
             raise web.HTTPError(401)
 
     @staticmethod
+    def redeem_code(redeem_url, code, audience, logger=None):
+        """Trades a one-time GovSpace code for an access token, or returns None.
+
+        The code works once, for this audience, for about a minute (POST /auth/handoff-codes/redeem).
+        Never log the code or the token.
+        """
+        try:
+            response = requests.post(redeem_url, json={"code": code, "audience": audience}, timeout=10)
+        except requests.RequestException as e:
+            if logger:
+                logger.warning("handoff code redeem failed: %s", type(e).__name__)
+            return None
+        if response.status_code != 200:
+            if logger:
+                logger.warning("handoff code refused: HTTP %s", response.status_code)
+            return None
+        try:
+            token = response.json().get("token")
+        except ValueError:
+            return None
+        return token if isinstance(token, str) and token else None
+
+    @staticmethod
     def verify_jwt_with_claims(token, signing_certificate, algorithms, audience, logger=None):
         opts = {}
         if not audience:
@@ -306,6 +344,22 @@ class JSONWebTokenAuthenticator(Authenticator):
         config=True,
         help="""The name of the query parameter used to specify the JWT token""")
     
+    code_param_name = Unicode(
+        default_value='code',
+        config=True,
+        help="""The name of the query parameter that carries a one-time GovSpace sign-in code.""")
+
+    code_redeem_url = Unicode(
+        default_value='',
+        config=True,
+        help="""URL that trades a one-time code for an access token (GovSpace: /auth/handoff-codes/redeem).
+        Codes are ignored when this is empty.""")
+
+    code_audience = Unicode(
+        default_value='gym',
+        config=True,
+        help="""The audience this hub redeems codes as. A code issued for another audience is refused.""")
+
     project_param_name = Unicode(
         config=True,
         help="""The name of the query parameter used to specify the project for a collaborative gym""")
