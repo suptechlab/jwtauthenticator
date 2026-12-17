@@ -94,6 +94,18 @@ class JSONWebTokenLoginHandler(BaseHandler):
                 url=_url,
             ))
 
+        # A failed sign-in for a project goes back to that project's page in GovSpace, not to auth_url's front
+        # page: a stale link (a token this hub no longer accepts, an expired code) then lands the member where
+        # they started, one click from launching again. The project id is quoted, so it stays one path segment
+        # on GovSpace's own host.
+        project_return_url = self.authenticator.project_return_url
+        if next_url and project_param_name and not project_param_content:
+            project_param_content = parse.parse_qs(parse.urlparse(next_url).query).get(project_param_name, "")
+            if isinstance(project_param_content, list):
+                project_param_content = project_param_content[0]
+        if project_return_url and project_param_content:
+            auth_url = project_return_url.replace('{project}', parse.quote(project_param_content, safe=''))
+
         if code_param_content:
             # The code wins over any token alongside it: it is the newer way in.
             token = self.redeem_code(code_redeem_url, code_param_content, self.authenticator.code_audience, self.log)
@@ -327,6 +339,13 @@ class JSONWebTokenAuthenticator(Authenticator):
     auth_url = Unicode(
         config=True,
         help="""URL for redirecting to in the case of invalid auth token""")
+
+    project_return_url = Unicode(
+        default_value='',
+        config=True,
+        help="""Where a failed sign-in that names a project goes instead of auth_url, with {project} for the project's
+        id (GovSpace: https://app.govspace.io/transform/gyms/{project}?tab=gyms). auth_url when empty or when the
+        address names no project.""")
 
     retpath_param = Unicode(
         config=True,
